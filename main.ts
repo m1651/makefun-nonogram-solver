@@ -34,11 +34,16 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Global cap on line-solve calls across the whole 10-puzzle set.
 // Per-puzzle caps, so one hard puzzle cannot eat the whole set budget.
 // Calibrated so the full 10-puzzle run stays well under the 60s wall even
-// on a slower grader CPU: the six smaller puzzles solve in ~100k solves,
-// the four 60-70 puzzles are nearly unconstrained (line solving forces ~2
-// cells) and cannot be solved in budget, so they are capped to fail fast.
+// on a slower grader CPU: the six smaller puzzles solve in ~100k solves.
+// The 60-70 tier is nearly unconstrained (line solving forces ~2 cells,
+// the root probe ~1 of ~4,000 unknowns) and does not solve even at 3M
+// solves, so it gets a much smaller cap: it fails fast instead of burning
+// the wall on a hopeless search. The threshold sits between the tiers
+// (40-50 tops out at 50x50=2,500 cells; 60-70 starts at 60x60=3,600).
 const GLOBAL_LINE_SOLVE_CAP = 800000;
 const PER_PUZZLE_LINE_SOLVE_CAP = 175000;
+const BIG_PUZZLE_LINE_SOLVE_CAP = 60000;
+const BIG_PUZZLE_CELLS = 3000;
 const PER_PUZZLE_NODE_CAP = 200000;
 // Placement counts are capped at this (only used to pick the branch line).
 const COUNT_CAP = 1000000;
@@ -49,7 +54,7 @@ let globalLineSolves = 0;
 // Line solver factory. Scratch arrays are reused across calls (the solver
 // is never re-entered while a call is in flight).
 // ---------------------------------------------------------------------
-export function createLineSolver(maxN, maxK) {
+export function createLineSolver(maxN, maxK, lineSolveCap = PER_PUZZLE_LINE_SOLVE_CAP) {
   const stride = maxK + 1;
   const SZ = (maxN + 1) * stride;
   const A = new Uint8Array(SZ);
@@ -61,6 +66,7 @@ export function createLineSolver(maxN, maxK) {
   const ps1 = new Int32Array(maxN + 1); // prefix count of known-filled cells
   const fillable = new Uint8Array(maxN);
   const emptyable = new Uint8Array(maxN);
+  const fdiff = new Int32Array(maxN + 1); // difference array for fillable
   let localSolves = 0;
 
   // Solve one line.
@@ -70,17 +76,23 @@ export function createLineSolver(maxN, maxK) {
   function solve(n, blocks, known, forced) {
     localSolves++;
     globalLineSolves++;
-    if (globalLineSolves > GLOBAL_LINE_SOLVE_CAP || localSolves > PER_PUZZLE_LINE_SOLVE_CAP) {
+    if (globalLineSolves > GLOBAL_LINE_SOLVE_CAP || localSolves > lineSolveCap) {
       return { status: 2, count: 0 };
     }
     const k = blocks.length;
-    const lim = (n + 1) * stride;
-    A.fill(0, 0, lim);
-    B.fill(0, 0, lim);
-    S.fill(0, 0, lim);
-    wA.fill(0, 0, lim);
-    wB.fill(0, 0, lim);
-    fillable.fill(0, 0, n);
+    // No full-array fills: every DP cell below is assigned unconditionally,
+    // so only the two boundary rows need explicit values (O(k), not O(n*k)).
+    // Row 0: A[0]=1, wA[0]=1 (empty prefix fits zero blocks); the rest 0.
+    // Row n of S: S[n][k]=1 (no blocks left to place); the rest 0.
+    const nS0 = n * stride;
+    for (let j = 0; j <= k; j++) {
+      A[j] = 0; B[j] = 0; wA[j] = 0; wB[j] = 0;
+      S[nS0 + j] = 0;
+    }
+    A[0] = 1;
+    wA[0] = 1;
+    S[nS0 + k] = 1;
+    // fillable is fully assigned by the difference-array prefix sum below.
     emptyable.fill(0, 0, n);
     ps0[0] = 0;
     ps1[0] = 0;
@@ -89,9 +101,8 @@ export function createLineSolver(maxN, maxK) {
       ps1[i + 1] = ps1[i] + (known[i] === 1 ? 1 : 0);
     }
 
-    // Forward DP.
-    A[0] = 1;
-    wA[0] = 1;
+    // Forward DP. Every cell is written on both branches, so no fill is
+    // needed: a cell that cannot be reached stays 0 by assignment.
     for (let i = 1; i <= n; i++) {
       const ki = known[i - 1];
       const iS = i * stride;
@@ -99,16 +110,24 @@ export function createLineSolver(maxN, maxK) {
       for (let j = 0; j <= k; j++) {
         if (ki !== 1) {
           A[iS + j] = A[imS + j] | B[imS + j];
-          let w = wA[imS + j] + wB[imS + j];
+          const w = wA[imS + j] + wB[imS + j];
           wA[iS + j] = w > COUNT_CAP ? COUNT_CAP : w;
+        } else {
+          A[iS + j] = 0;
+          wA[iS + j] = 0;
         }
         if (j >= 1) {
           const b = blocks[j - 1];
           if (i >= b && ps0[i] - ps0[i - b] === 0) {
-            const a = A[(i - b) * stride + (j - 1)];
-            B[iS + j] = a;
+            B[iS + j] = A[(i - b) * stride + (j - 1)];
             wB[iS + j] = wA[(i - b) * stride + (j - 1)];
+          } else {
+            B[iS + j] = 0;
+            wB[iS + j] = 0;
           }
+        } else {
+          B[iS + j] = 0;
+          wB[iS + j] = 0;
         }
       }
     }
@@ -117,8 +136,8 @@ export function createLineSolver(maxN, maxK) {
     let count = wA[nS + k] + wB[nS + k];
     if (count > COUNT_CAP) count = COUNT_CAP;
 
-    // Backward DP.
-    S[nS + k] = 1;
+    // Backward DP (row n of S was set in the boundary init above; every
+    // cell here is assigned unconditionally, so no fill is needed).
     for (let i = n - 1; i >= 0; i--) {
       const iS = i * stride;
       const ipS = (i + 1) * stride;
@@ -140,19 +159,26 @@ export function createLineSolver(maxN, maxK) {
     }
 
     // Which cells can be filled: union over blocks and valid starts.
+    // Difference array: mark [s,e) per valid start, then one prefix sum
+    // (O(k*n) instead of O(k*n*b) for re-marking every block cell).
+    fdiff.fill(0, 0, n + 1);
     for (let j = 0; j < k; j++) {
       const b = blocks[j];
-      const lo = 0;
-      const hi = n - b;
-      for (let s = lo; s <= hi; s++) {
+      for (let s = 0; s <= n - b; s++) {
         if (ps0[s + b] - ps0[s] !== 0) continue;
         if (!A[s * stride + j]) continue;
         const e = s + b;
         // S[e+1][j+1] assumes the separator cell e is empty: verify it.
         if (e !== n && (known[e] === 1 || !S[(e + 1) * stride + (j + 1)])) continue;
         if (e === n && j + 1 !== k) continue;
-        for (let p = s; p < e; p++) fillable[p] = 1;
+        fdiff[s]++;
+        fdiff[e]--;
       }
+    }
+    let run = 0;
+    for (let p = 0; p < n; p++) {
+      run += fdiff[p];
+      fillable[p] = run > 0 ? 1 : 0;
     }
     // Which cells can be empty. The prefix before p may end with cell p-1
     // empty (A) or with block j-1 ending exactly at p-1 (B); either way
@@ -206,7 +232,7 @@ function solvePuzzle(puz) {
   let maxK = 0;
   for (const cl of rows) if (cl.length > maxK) maxK = cl.length;
   for (const cl of cols) if (cl.length > maxK) maxK = cl.length;
-  const ls = createLineSolver(maxN, maxK);
+  const ls = createLineSolver(maxN, maxK, W * H > BIG_PUZZLE_CELLS ? BIG_PUZZLE_LINE_SOLVE_CAP : PER_PUZZLE_LINE_SOLVE_CAP);
   const known = new Int8Array(maxN);
   const forced = new Int8Array(maxN);
   const rowCount = new Int32Array(H);
